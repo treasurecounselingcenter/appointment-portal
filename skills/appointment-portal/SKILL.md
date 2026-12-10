@@ -5,6 +5,44 @@ description: Work on the Treasure Appointment Portal using its Next.js routes, S
 
 # Appointment Portal
 
+## Architecture overview
+
+Treasure Counseling Center's full-stack clinic portal. Next.js 16 App Router (Turbopack) frontend, Supabase (Postgres + Auth) backend, deployed on Vercel (function region: Mumbai `bom1`). Two roles: **admin** (full access) and **staff** (limited UI buttons via `useRole()` hook).
+
+### Database schema (Supabase Postgres)
+
+```
+clients            ← core entity, soft-deletable (is_deleted bool)
+├── appointments        ← status: Pending | Accepted | Rejected | Closed
+│   ├── application_forms    (1:1, keyed by appointment_id)
+│   ├── mental_status_exams  (1:1, keyed by appointment_id, Client type only)
+│   └── plan_entries         (1:many, keyed by appointment_id, Client type only)
+├── student_intake      (1:1, keyed by client_id, Student type only)
+├── parents_details     (1:1, keyed by client_id, Student type only)
+├── assessment_reports  (1:1, keyed by client_id, Student type only)
+├── remediation_entries (1:many, keyed by client_id, Student type only)
+├── student_attendance  (1:many, keyed by client_id, Student type only)
+├── client_payments     (1:1, stores total fee config only — not individual payments)
+└── transactions        (single source of truth for ALL money flow)
+    └── transaction_audit (audit log per transaction)
+
+bank_transfers     ← standalone, admin bank-to-bank records
+profiles           ← maps auth.users to roles (admin/staff)
+```
+
+**Key patterns:**
+- `transactions` table is the single source of truth for all income/expense. Uses `amount_paise` (integer paise), convert at display boundary. Payments are NOT stored in `client_payments` — that table holds only fee config (total + notes).
+- `client_type` on `clients` is either `'Student'` or `'Client'`, determines which forms/tabs show.
+- For students, `tuitionPaid` only counts transactions with category `'Tuition fee'` or `'Session fee'`.
+- Soft delete: `is_deleted` on `clients`. Phone mutation on new appointment creation: `deleted_{uuid_prefix}_{phone}` frees the phone for reuse. `softDeleteClient` sets `is_deleted: true` only. `deleteDataBeforeDate` also soft-deletes orphan clients.
+- Appointment status flow: `Pending` → `Accepted`/`Rejected` → `Closed` (admin only via `closeTreatment`).
+
+### Git workflow
+
+- `origin` = personal fork, `upstream` = company repo (`treasurecounselingcenter/appointment-portal`)
+- Push flow: local `main` → `origin main` → PR to `upstream main:dev` → merge to `upstream main` for production
+- Vercel: separate dev/prod projects, both auto-deploy from their branches
+
 ## Find the entry point
 
 - Start in [frontend/app](../../frontend/app). The `(auth)` group contains login. The `(dashboard)` group contains the dashboard, appointments, clients, students, client details, accounts, letters, profile, and settings. Route groups are omitted from URLs. The dashboard layout loads the current user and passes the role and email to `DashboardShell`.
@@ -13,6 +51,26 @@ description: Work on the Treasure Appointment Portal using its Next.js routes, S
 ## Follow the Supabase call from the UI
 
 Client pages and modals import Next.js server actions from [lib/actions](../../frontend/lib/actions) for portal data. Follow the existing action and its callers before changing a query or return value. Actions commonly return named data fields and an `error` field. For example, `getAppointments` returns `appointments`, `total`, and `error`. Shared action authentication helpers can throw when the session is missing, and successful login and logout redirect.
+
+### Server actions map (`lib/actions/appointments.ts`)
+
+| Action | Purpose | Key details |
+|--------|---------|-------------|
+| `searchClientByPhone` | Find returning client | Filters `is_deleted: false`, returns latest appointment info |
+| `createAppointment` | New/returning appointment | Handles phone mutation for deleted clients, creates application form |
+| `getAppointments` | List with filters | Joins clients (`!inner`), excludes deleted, server-paginated |
+| `updateAppointmentStatus` | Accept/Reject | Simple status update |
+| `closeTreatment` | Close treatment | Admin-only, closes one appointment or all accepted for a client |
+| `getApprovedClients` | Clients/Students tables | Fetches Accepted+Closed, computes payment summary, attendance count |
+| `getClientDetails` | Full client record | Assembles client + appointment + all related forms/records |
+| `getClientPaymentConfig` | Payment modal data | Reads from `transactions`, computes `tuitionPaid` for students |
+| `addPaymentEntry` | Record payment | Writes to `transactions` with `source: 'client'`, creates audit log |
+| `addStudentAttendance` | Attendance + payment | Saves attendance record + writes `Tuition fee` transaction |
+| `deleteStudentAttendance` | Remove attendance | Deletes record, voids matching transaction |
+| `softDeleteClient` | Soft delete | Sets `is_deleted: true` (does NOT mutate phone) |
+| `deleteDataBeforeDate` | Cleanup old data | Deletes old appointments, soft-deletes orphan clients, voids transactions |
+| `getDashboardStats` | Dashboard counts | Uses `!inner` join to exclude orphan/deleted clients |
+| `getAllDataForExport` | Excel backup | Exports all 10 tables in batches of 1000 |
 
 - **Session and roles.** The login page calls `login` in `auth.ts`, which uses `signInWithPassword`. The cookie-backed [server client](../../frontend/lib/supabase/server.ts) is used by actions and server layouts. The separate [browser client](../../frontend/lib/supabase/client.ts) is available for browser-side Supabase code. Both use `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY`. [proxy.ts](../../frontend/proxy.ts) calls `auth.getUser()`, propagates refreshed cookies, and redirects invalid sessions to `/login`. `getCurrentUser` reads `profiles` for the authenticated user. `requireAdmin()` guards Accounts and Settings layouts. Check authorization within any new privileged action callable from the browser. Verify deployed schema and row-level security separately when a change depends on them. This repository does not contain their definitions.
 - **Appointments.** `AddAppointmentModal` calls `searchClientByPhone` for returning clients. The Appointments page calls `createAppointment`, which updates or inserts the client, inserts a `Pending` appointment, and starts an application form. `getAppointments` joins client data and applies filters and pagination before mapping database fields to the UI shape. Follow the page's refresh behavior after mutations.
@@ -25,3 +83,4 @@ Client pages and modals import Next.js server actions from [lib/actions](../../f
 - Reuse [DataTable](../../frontend/components/ui/DataTable.tsx) for portal lists. Pass `columns` and `data` for local pagination, as Transaction History does. For server pagination, pass `total`, `currentPage`, `pageSize`, and `onPageChange` with the rows for the fetched page, as the Appointments page does. Use its loading and empty states.
 - Reuse [FilterHeader](../../frontend/components/ui/FilterHeader.tsx) for controlled search, select, and date filters. Pages own filter state and fetching. Use its `children` slot for feature controls. Use [DeleteConfirmationModal](../../frontend/components/ui/DeleteConfirmationModal.tsx) for destructive confirmations with caller-owned state and callbacks.
 - Reuse [DashboardShell](../../frontend/components/dashboard/DashboardShell.tsx) through the dashboard layout. For client detail forms, check [ClientDetailSections](../../frontend/components/clientDetails/ClientDetailSections.tsx) for `Field`, `FormSection`, `TextGrid`, and `RepeatSection` before introducing another form pattern.
+- Role-based visibility: use the `useRole()` hook to conditionally show admin-only buttons (delete, close treatment, settings).
